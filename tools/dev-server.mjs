@@ -16,7 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
-import { appendBrowserLogFromBody, LOG_FILE, ROOT } from './log-sink.mjs';
+import { appendBrowserLogFromBody, LOG_FILE, MAX_LOG_FILE_BYTES, prepareLogFile, ROOT } from './log-sink.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8787);
@@ -151,19 +151,125 @@ function openBrowser(url) {
     }
 }
 
-const server = http.createServer((req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+const MAX_LOG_BODY_BYTES = 65_536;
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
-    if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        res.end();
+/** @param {string | undefined} addr */
+function isLoopbackAddress(addr) {
+    if (!addr) return false;
+    return addr === '::1' || addr.startsWith('127.') || addr.startsWith('::ffff:127.');
+}
+
+/**
+ * Browser log posts must come from the simulator page itself: same origin as this server, a loopback-hosted
+ * page (custom CONSOLE_PIPE_URL), or a file:// page on this machine. Other websites are refused before the body is read.
+ * @param {import('http').IncomingMessage} req
+ * @returns {string | null | false} origin to echo for CORS, null when no Origin was sent, false when refused
+ */
+function allowedLogOrigin(req) {
+    const origin = req.headers.origin;
+    if (origin === undefined) return null;
+    if (origin === 'null') return isLoopbackAddress(req.socket.remoteAddress) ? 'null' : false;
+    let parsed;
+    try {
+        parsed = new URL(origin);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (req.headers.host && parsed.host === req.headers.host) return origin;
+    if (LOOPBACK_HOSTNAMES.has(parsed.hostname) && isLoopbackAddress(req.socket.remoteAddress)) return origin;
+    return false;
+}
+
+/**
+ * @param {import('http').IncomingMessage} req
+ * @param {import('http').ServerResponse} res
+ */
+function handleLogPost(req, res) {
+    const allowed = allowedLogOrigin(req);
+    if (allowed === false) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+        res.end('Forbidden');
+        req.destroy();
         return;
     }
+    if (allowed) {
+        res.setHeader('Access-Control-Allow-Origin', allowed);
+        res.setHeader('Vary', 'Origin');
+    }
+    const tooLarge = () => {
+        res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
+        res.end('Payload Too Large');
+        req.destroy();
+    };
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_LOG_BODY_BYTES) {
+        tooLarge();
+        return;
+    }
+    /** @type {Buffer[]} */
+    const chunks = [];
+    let received = 0;
+    let aborted = false;
+    req.on('data', (c) => {
+        if (aborted) return;
+        received += c.length;
+        if (received > MAX_LOG_BODY_BYTES) {
+            aborted = true;
+            chunks.length = 0;
+            tooLarge();
+            return;
+        }
+        chunks.push(c);
+    });
+    req.on('end', () => {
+        if (aborted) return;
+        try {
+            const line = appendBrowserLogFromBody(Buffer.concat(chunks).toString('utf8'));
+            if (line === null) {
+                res.writeHead(507, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Log size limit reached');
+                return;
+            }
+            process.stdout.write(line + '\n');
+            res.writeHead(204);
+            res.end();
+        } catch (e) {
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(String(e));
+        }
+    });
+}
 
+const server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
     const pathname = url.pathname;
+
+    if (pathname === '/log') {
+        if (req.method === 'OPTIONS') {
+            const allowed = allowedLogOrigin(req);
+            if (allowed) {
+                res.setHeader('Access-Control-Allow-Origin', allowed);
+                res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+                res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+                res.setHeader('Vary', 'Origin');
+            }
+            res.writeHead(allowed === false ? 403 : 204);
+            res.end();
+            return;
+        }
+    } else {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+        if (req.method === 'OPTIONS') {
+            res.writeHead(204);
+            res.end();
+            return;
+        }
+    }
 
     if (req.method === 'GET' && pathname === '/health') {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -202,22 +308,7 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST' && pathname === '/log') {
-        let body = '';
-        req.on('data', (c) => {
-            body += c;
-            if (body.length > 2_000_000) req.destroy();
-        });
-        req.on('end', () => {
-            try {
-                const line = appendBrowserLogFromBody(body);
-                process.stdout.write(line + '\n');
-                res.writeHead(204);
-                res.end();
-            } catch (e) {
-                res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-                res.end(String(e));
-            }
-        });
+        handleLogPost(req, res);
         return;
     }
 
@@ -290,7 +381,7 @@ function startHttpServer() {
                 `  → this PC: ${entry}\n` +
                 lanHint +
                 `  → LCD icon library: ${libRel || '.'}${path.sep}icons (override: TSTAT_LCD_LIB)\n` +
-                `  → console log ${path.relative(ROOT, LOG_FILE)}\n` +
+                `  → console log ${path.relative(ROOT, LOG_FILE)} (capped at ${MAX_LOG_FILE_BYTES} bytes; TSTAT_LOG_MAX_BYTES)\n` +
                 `Tail (PowerShell): Get-Content ${path.relative(ROOT, LOG_FILE)} -Wait`
         );
         openBrowser(entry);
@@ -316,4 +407,5 @@ function startHttpServer() {
     }
 }
 
+prepareLogFile();
 startHttpServer();
