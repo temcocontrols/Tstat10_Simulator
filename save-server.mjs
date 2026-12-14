@@ -22,7 +22,13 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST' && req.url.startsWith('/save_settings')) {
-        const requestUrl = new URL(req.url, `http://${req.headers.host}`);
+        let requestUrl;
+        try {
+            requestUrl = new URL(req.url, `http://${req.headers.host}`);
+        } catch {
+            res.writeHead(400, { 'Content-Type': 'text/plain' });
+            return res.end('Bad Request: Invalid request URL.');
+        }
         const fileName = requestUrl.searchParams.get('file');
 
         if (!fileName || !SAVABLE_SCREEN_FILENAMES.includes(fileName)) {

@@ -151,7 +151,21 @@ function openBrowser(url) {
     }
 }
 
-const server = http.createServer((req, res) => {
+/** @param {import('http').ServerResponse} res */
+function sendBadRequest(res) {
+    if (res.headersSent) {
+        res.destroy();
+        return;
+    }
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+}
+
+/**
+ * @param {import('http').IncomingMessage} req
+ * @param {import('http').ServerResponse} res
+ */
+function handleRequest(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -162,7 +176,13 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+    let url;
+    try {
+        url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+    } catch {
+        sendBadRequest(res);
+        return;
+    }
     const pathname = url.pathname;
 
     if (req.method === 'GET' && pathname === '/health') {
@@ -271,6 +291,21 @@ const server = http.createServer((req, res) => {
         res.writeHead(200);
         res.end(data);
     });
+}
+
+const server = http.createServer((req, res) => {
+    // A throw escaping a request listener is uncaught and exits the process.
+    try {
+        handleRequest(req, res);
+    } catch (err) {
+        console.error('[dev-server] request failed:', err);
+        if (res.headersSent) {
+            res.destroy();
+            return;
+        }
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Internal server error');
+    }
 });
 
 function startHttpServer() {
