@@ -151,19 +151,31 @@ function openBrowser(url) {
     }
 }
 
-const server = http.createServer((req, res) => {
+/**
+ * Only the console-pipe handlers are cross-origin (console-pipe-client.js on file:// pages or a custom
+ * CONSOLE_PIPE_URL); neither returns file data. Every other response (project tree, console log, LCD lib)
+ * must stay readable by same-origin pages only, so call this only from inside those handlers.
+ * @param {import('http').ServerResponse} res
+ */
+function allowConsolePipeCrossOrigin(res) {
+    res.removeHeader('Cross-Origin-Resource-Policy');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+}
+
+const server = http.createServer((req, res) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
+    const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+    const pathname = url.pathname;
 
     if (req.method === 'OPTIONS') {
+        if (pathname === '/log' || pathname === '/__tstat_dev_probe') allowConsolePipeCrossOrigin(res);
         res.writeHead(204);
         res.end();
         return;
     }
-
-    const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
-    const pathname = url.pathname;
 
     if (req.method === 'GET' && pathname === '/health') {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -173,6 +185,7 @@ const server = http.createServer((req, res) => {
 
     /** Enables console-pipe-client.js to detect npm start / this dev server (no static file server has this). */
     if (req.method === 'GET' && pathname === '/__tstat_dev_probe') {
+        allowConsolePipeCrossOrigin(res);
         res.writeHead(204);
         res.end();
         return;
@@ -202,6 +215,7 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST' && pathname === '/log') {
+        allowConsolePipeCrossOrigin(res);
         let body = '';
         req.on('data', (c) => {
             body += c;
